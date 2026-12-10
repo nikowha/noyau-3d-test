@@ -5,6 +5,13 @@
   <title>Private test</title>
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#1d1d1d">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="Modeler">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-180.png">
   <style>
     :root { color-scheme: dark; }
     html, body { height: 100%; margin: 0; background: #1d1d1d; color: #dcdcdc; font: 15px/1.4 system-ui, sans-serif; }
@@ -20,12 +27,18 @@
     <form id="lockForm">
       <label for="accessCode">Access code</label>
       <input id="accessCode" type="password" autocomplete="current-password" autocapitalize="off" required>
-      <button id="unlock" type="submit">Unlock</button>
-      <div id="message"></div>
+      <button id="unlock" type="submit" disabled>Unlock</button>
+      <div id="message">Loading…</div>
     </form>
   </div>
   <script type="module">
     const STORED_KEY = 'modelerAccessKey';
+    const ARCHIVE_CACHE = 'modelerArchive';
+    const ARCHIVE_ADDRESS = new URL('saved-archive', location.href).href;
+    const ARCHIVE_META_HEADER = 'X-Archive-Meta';
+    // Attente maximale du réseau quand une version est déjà gardée sur l'appareil.
+    const META_TIMEOUT_MILLISECONDS = 4000;
+    const ARCHIVE_TIMEOUT_MILLISECONDS = 20000;
     const elementById = (id) => document.getElementById(id);
     const fromBase64 = (text) => Uint8Array.from(atob(text), (letter) => letter.charCodeAt(0));
     const toBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
@@ -76,36 +89,122 @@
       await import(URL.createObjectURL(new Blob([files['app.js']], { type: 'text/javascript' })));
     }
 
-    // Charge l'archive et ouvre la page avec la clé donnée.
-    async function openWith(keyBytes, meta) {
-      const response = await fetch('app.enc', { cache: 'no-cache' });
-      const bytes = await decryptArchive(keyBytes, meta, await response.arrayBuffer());
-      await startApplication(unpackFiles(bytes));
-    }
-
-    const meta = await (await fetch('app.enc.json', { cache: 'no-cache' })).json();
-    const storedKey = localStorage.getItem(STORED_KEY);
-    let opened = false;
-    if (storedKey) {
-      elementById('message').textContent = 'Loading…';
-      try { await openWith(fromBase64(storedKey), meta); opened = true; }
-      catch { localStorage.removeItem(STORED_KEY); elementById('message').textContent = ''; }
-    }
-
-    if (!opened) elementById('lockForm').addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const message = elementById('message');
-      message.textContent = 'Loading…';
-      elementById('unlock').disabled = true;
+    // Lit la version gardée sur l'appareil : { meta, encrypted }, ou null.
+    async function readSavedArchive() {
       try {
-        const keyBytes = await deriveKeyBytes(elementById('accessCode').value.trim(), meta);
-        await openWith(keyBytes, meta);
-        localStorage.setItem(STORED_KEY, toBase64(keyBytes));
-      } catch {
-        message.textContent = 'Wrong code.';
-        elementById('unlock').disabled = false;
+        const saved = await (await caches.open(ARCHIVE_CACHE)).match(ARCHIVE_ADDRESS);
+        return saved ? { meta: JSON.parse(saved.headers.get(ARCHIVE_META_HEADER)), encrypted: await saved.arrayBuffer() } : null;
+      } catch (error) {
+        console.error('readSavedArchive', error);
+        return null;
       }
-    });
+    }
+
+    // Garde une version sur l'appareil. L'archive et ses réglages vont dans une seule entrée : jamais dépareillés.
+    async function saveArchive({ meta, encrypted }) {
+      try {
+        const cache = await caches.open(ARCHIVE_CACHE);
+        await cache.put(ARCHIVE_ADDRESS, new Response(encrypted, { headers: { [ARCHIVE_META_HEADER]: JSON.stringify(meta) } }));
+      } catch (error) {
+        console.error('saveArchive', error);
+      }
+    }
+
+    // Télécharge un fichier du site. timeout (en ms) coupe une attente trop longue ; null attend sans limite.
+    async function download(name, timeout) {
+      const response = await fetch(name, { cache: 'no-cache', ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}) });
+      if (!response.ok) throw new Error(`${name}: ${response.status}`);
+      return response.arrayBuffer();
+    }
+
+    // Donne la version en ligne, sans la retélécharger si c'est celle déjà gardée.
+    async function readOnlineArchive(saved) {
+      const meta = JSON.parse(new TextDecoder().decode(await download('app.enc.json', saved && META_TIMEOUT_MILLISECONDS)));
+      if (saved?.meta.sha256 === meta.sha256) return saved;
+      const encrypted = await download('app.enc', saved && ARCHIVE_TIMEOUT_MILLISECONDS);
+      const digest = toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', encrypted)));
+      // Pendant une publication, les deux fichiers peuvent venir de deux versions.
+      if (digest !== meta.sha256) throw new Error('The site is being updated');
+      await saveArchive({ meta, encrypted });
+      return { meta, encrypted };
+    }
+
+    // Donne la version en ligne, ou la version gardée sans réseau.
+    async function loadArchive() {
+      const saved = await readSavedArchive();
+      try {
+        return await readOnlineArchive(saved);
+      } catch (error) {
+        if (!saved) throw error;
+        return saved;
+      }
+    }
+
+    // Déchiffre l'app avec une clé. Renvoie ses fichiers, ou null si la clé n'est pas la bonne.
+    async function unlockFiles(keyBytes, { meta, encrypted }) {
+      try {
+        return unpackFiles(await decryptArchive(keyBytes, meta, encrypted));
+      } catch (error) {
+        if (error.name === 'OperationError') return null;
+        throw error;
+      }
+    }
+
+    // Demande le code jusqu'au bon, garde la clé et renvoie les fichiers de l'app.
+    function askAccessCode(archive) {
+      const message = elementById('message');
+      const unlock = elementById('unlock');
+      message.textContent = '';
+      unlock.disabled = false;
+      return new Promise((resolve, reject) => {
+        elementById('lockForm').addEventListener('submit', async () => {
+          message.textContent = 'Loading…';
+          unlock.disabled = true;
+          try {
+            const keyBytes = await deriveKeyBytes(elementById('accessCode').value.trim(), archive.meta);
+            const files = await unlockFiles(keyBytes, archive);
+            if (files) {
+              localStorage.setItem(STORED_KEY, toBase64(keyBytes));
+              resolve(files);
+              return;
+            }
+            message.textContent = 'Wrong code.';
+            unlock.disabled = false;
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+    }
+
+    // Prépare l'ouverture sans réseau : page gardée par le service worker, stockage à ne pas effacer.
+    async function prepareOffline() {
+      try {
+        await navigator.serviceWorker?.register('serviceWorker.js');
+        await navigator.storage?.persist?.();
+      } catch (error) {
+        console.error('prepareOffline', error);
+      }
+    }
+
+    // Charge l'app, la déverrouille avec la clé gardée ou le code, puis la lance.
+    async function openApplication() {
+      const archive = await loadArchive();
+      const storedKey = localStorage.getItem(STORED_KEY);
+      const files = (storedKey && await unlockFiles(fromBase64(storedKey), archive)) || await askAccessCode(archive);
+      await startApplication(files);
+    }
+
+    elementById('lockForm').addEventListener('submit', (event) => event.preventDefault());
+    prepareOffline();
+    try {
+      await openApplication();
+    } catch (error) {
+      console.error('openApplication', error);
+      const message = elementById('message');
+      if (message) message.textContent = navigator.onLine ? `Could not open the app: ${error.message}` : 'No connection. Open the app once online first.';
+      if (message) window.addEventListener('online', () => location.reload(), { once: true });
+    }
   </script>
 </body>
 </html>
